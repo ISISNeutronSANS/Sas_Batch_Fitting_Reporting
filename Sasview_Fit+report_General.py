@@ -163,25 +163,28 @@ def normalize_name(name: str) -> str:
     return "".join(character for character in name.lower() if character.isalnum())
 
 
-def set_parameter(model, parameter_name: str | None, value: float) -> None:
-    """Set a parameter value on a sasmodels BUMPS model."""
+def _get_param_ref(model, parameter_name: str | None):
+    """Retrieve reference to a model parameter object or attribute."""
     if parameter_name is None:
-        return
+        return None
     if hasattr(model, "parameters"):
         params = model.parameters() if callable(model.parameters) else model.parameters
         if parameter_name in params:
-            param_obj = params[parameter_name]
-            if hasattr(param_obj, "value"):
-                param_obj.value = float(value)
-            else:
-                setattr(model, parameter_name, float(value))
-            return
+            return params[parameter_name]
     if hasattr(model, parameter_name):
-        attr = getattr(model, parameter_name)
-        if hasattr(attr, "value"):
-            attr.value = float(value)
-        else:
-            setattr(model, parameter_name, float(value))
+        return getattr(model, parameter_name)
+    return None
+
+
+def set_parameter(model, parameter_name: str | None, value: float) -> None:
+    """Set a parameter value on a sasmodels BUMPS model."""
+    target = _get_param_ref(model, parameter_name)
+    if target is None:
+        return
+    if hasattr(target, "value"):
+        target.value = float(value)
+    else:
+        setattr(model, parameter_name, float(value))
 
 
 def set_parameter_range(
@@ -193,34 +196,21 @@ def set_parameter_range(
     """Set a BUMPS fitting range for a parameter."""
     if parameter_name is None:
         return
-    if hasattr(model, "parameters"):
-        params = model.parameters() if callable(model.parameters) else model.parameters
-        if parameter_name in params:
-            params[parameter_name].range(lower, upper)
-            return
-    if hasattr(model, parameter_name):
-        attr = getattr(model, parameter_name)
-        if hasattr(attr, "range"):
-            attr.range(lower, upper)
-            return
+    target = _get_param_ref(model, parameter_name)
+    if target is not None and hasattr(target, "range"):
+        target.range(lower, upper)
+        return
     raise KeyError(f"Parameter {parameter_name!r} is not available in model.")
 
 
 def get_parameter_value(model, parameter_name: str) -> float:
     """Get the numeric value of a parameter from a sasmodels BUMPS model."""
-    if hasattr(model, "parameters"):
-        params = model.parameters() if callable(model.parameters) else model.parameters
-        if parameter_name in params:
-            param_obj = params[parameter_name]
-            if hasattr(param_obj, "value"):
-                return float(param_obj.value)
-            return float(param_obj)
-    if hasattr(model, parameter_name):
-        attr = getattr(model, parameter_name)
-        if hasattr(attr, "value"):
-            return float(attr.value)
+    target = _get_param_ref(model, parameter_name)
+    if target is not None:
+        if hasattr(target, "value"):
+            return float(target.value)
         try:
-            return float(attr)
+            return float(target)
         except (ValueError, TypeError):
             pass
     return np.nan
@@ -332,23 +322,19 @@ def setup_model_parameters(
             continue
 
         # Rule: Scales fixed to 1, with a mechanism to select if they are fitted or not
-        is_scale = (name == "scale" or name.endswith("_scale") or "scale" in name)
-        if is_scale:
-            should_fit_scale = False
-            if isinstance(fit_scales, bool):
-                should_fit_scale = fit_scales
-            elif hasattr(fit_scales, "__contains__"):
-                should_fit_scale = name in fit_scales
-
+        if "scale" in name:
+            should_fit_scale = (
+                fit_scales
+                if isinstance(fit_scales, bool)
+                else (name in fit_scales if hasattr(fit_scales, "__contains__") else False)
+            )
             val = initial_values_user.get(name, DEFAULT_SCALE_VALUE)
             if not should_fit_scale and name not in bounds_user:
                 fixed_values[name] = float(val)
-                continue
             else:
-                bnd = bounds_user.get(name, DEFAULT_SCALE_BOUNDS)
                 fit_initial[name] = float(val)
-                fit_bounds[name] = bnd
-                continue
+                fit_bounds[name] = bounds_user.get(name, DEFAULT_SCALE_BOUNDS)
+            continue
 
         # Rule: Power values set to 4 if not defined otherwise by the user at the start
         if "power" in name:
@@ -522,8 +508,12 @@ def load_sasdata(filename: Path):
     q = np.asarray(data.x, dtype=float)
     intensity = np.asarray(data.y, dtype=float)
 
-    if getattr(data, "dy", None) is not None:
+    if getattr(data, "dy", None) is not None and np.any(np.asarray(data.dy, dtype=float) > 0):
         uncertainty = np.asarray(data.dy, dtype=float)
+        invalid_err = (uncertainty <= 0.0) | ~np.isfinite(uncertainty)
+        if np.any(invalid_err):
+            fallback_err = np.sqrt(np.maximum(np.abs(intensity), 1.0))
+            uncertainty = np.where(invalid_err, fallback_err, uncertainty)
     else:
         uncertainty = np.sqrt(np.maximum(np.abs(intensity), 1.0))
 
@@ -878,18 +868,14 @@ def write_summary(
 
         for result in results:
             row = dict(result)
-            if "p68_intervals" in result and result["p68_intervals"]:
+            if result.get("p68_intervals"):
                 ci_dict = result["p68_intervals"]
+                norm_ci = {normalize_name(k): v for k, v in ci_dict.items()}
                 for param in fit_parameters:
-                    stat = None
                     norm_param = normalize_name(param)
-                    for k, v in ci_dict.items():
-                        if norm_param == normalize_name(k):
-                            stat = v
-                            break
+                    stat = norm_ci.get(norm_param)
                     if stat is None:
-                        for k, v in ci_dict.items():
-                            norm_k = normalize_name(k)
+                        for norm_k, v in norm_ci.items():
                             if norm_param in norm_k or norm_k in norm_param:
                                 stat = v
                                 break
@@ -901,6 +887,124 @@ def write_summary(
             writer.writerow(row)
 
     return output_path
+
+
+def _log_fit_success(
+    result: dict,
+    fit_parameter_names: list[str],
+    curve_path: Path,
+    plot_path: Path,
+) -> None:
+    """Print standard fit diagnostics to terminal."""
+    print(f"  Sample type:             {result['sample_type']}")
+    print(f"  Points:                  {result['n_points']}")
+    print(f"  Reduced chi2:            {result['reduced_chi_squared']:.6g}")
+    for p in fit_parameter_names:
+        val = result.get(p, np.nan)
+        print(f"  {p:24s}: {val:.6g}")
+    print(f"  Curve:                   {curve_path}")
+    print(f"  Plot:                    {plot_path}")
+
+
+def _print_stage_summary(
+    stage_label: str,
+    total_files: int,
+    successful_fits: int,
+    output_dir: Path,
+    summary_path: Path,
+) -> None:
+    """Print summary statistics for a completed fitting stage."""
+    print()
+    print("=" * 70)
+    print(f"{stage_label} COMPLETE")
+    print("=" * 70)
+    print(f"Total files:       {total_files}")
+    print(f"Successful fits:   {successful_fits}")
+    print(f"Failed fits:       {total_files - successful_fits}")
+    print(f"Output directory:  {output_dir}")
+    print(f"Summary CSV:       {summary_path}")
+    print("=" * 70)
+
+
+def run_batch_stage(
+    stage_label: str,
+    method: str,
+    data_files: list[Path],
+    kernel,
+    fit_initial: dict[str, float],
+    fit_bounds: dict[str, tuple[float, float]],
+    fixed_values: dict[str, float],
+    pd_configs: list[tuple[str, str]],
+    output_dir: Path,
+    initial_params_map: dict[str, dict] | None = None,
+    **fitter_kwargs,
+) -> tuple[list[dict], dict[str, dict]]:
+    """
+    Execute a batch fitting stage over a collection of data files.
+
+    Returns:
+        stage_results: list of result dicts (including failed fits)
+        opt_results_map: dict of {filename: result} for successful fits
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fit_parameter_names = list(fit_initial.keys())
+
+    print()
+    print("=" * 70)
+    print(f"{stage_label} ({output_dir})")
+    if initial_params_map:
+        print("Using previous stage results as starting parameters")
+    print("=" * 70)
+
+    stage_results: list[dict] = []
+    opt_results_map: dict[str, dict] = {}
+
+    for index, filename in enumerate(data_files, start=1):
+        print(f"\n[{index}/{len(data_files)}] [{method.upper()}] {filename.name}")
+
+        if initial_params_map is not None and filename.name not in initial_params_map:
+            print("  SKIPPED: Prior stage fit failed or unavailable.")
+            stage_results.append({
+                "sample": filename.stem,
+                "filename": str(filename),
+                "status": "FAILED",
+                "error": "Prior stage fit unavailable",
+            })
+            continue
+
+        init_vals = initial_params_map.get(filename.name) if initial_params_map else None
+
+        try:
+            result = fit_one_file(
+                filename=filename,
+                kernel=kernel,
+                fit_parameters=fit_initial,
+                parameter_bounds=fit_bounds,
+                fixed_parameters=fixed_values,
+                pd_configs=pd_configs,
+                method=method,
+                initial_values=init_vals,
+                **fitter_kwargs,
+            )
+
+            curve_path = write_fit_curve(result, output_dir=output_dir)
+            plot_path = write_plot(result, output_dir=output_dir)
+
+            stage_results.append(result)
+            opt_results_map[filename.name] = result
+
+            _log_fit_success(result, fit_parameter_names, curve_path, plot_path)
+
+        except Exception as error:
+            print(f"  FAILED: {error}")
+            stage_results.append({
+                "sample": filename.stem,
+                "filename": str(filename),
+                "status": "FAILED",
+                "error": str(error),
+            })
+
+    return stage_results, opt_results_map
 
 
 # ============================================================================
@@ -947,6 +1051,24 @@ def main(argv: list[str] | None = None) -> int:
         default=DREAM_SAMPLES,
         help=f"Number of samples for Stage 2 DREAM MCMC (default: {DREAM_SAMPLES})",
     )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help=f"Input data directory (default: {DATA_DIR})",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help=f"Stage 1 output directory (default: {OUTPUT_DIR})",
+    )
+    parser.add_argument(
+        "--dream-dir",
+        type=Path,
+        default=None,
+        help=f"Stage 2 DREAM output directory (default: {DREAM_OUTPUT_DIR})",
+    )
 
     args = parser.parse_args(argv)
 
@@ -955,17 +1077,21 @@ def main(argv: list[str] | None = None) -> int:
     active_dream_samples = args.samples
     run_dream = ENABLE_STAGE2_DREAM and not args.no_dream
 
-    if not DATA_DIR.exists():
-        print(f"ERROR: Data directory does not exist: {DATA_DIR}")
+    active_data_dir = args.data_dir if args.data_dir is not None else DATA_DIR
+    active_output_dir = args.output_dir if args.output_dir is not None else OUTPUT_DIR
+    active_dream_dir = args.dream_dir if args.dream_dir is not None else DREAM_OUTPUT_DIR
+
+    if not active_data_dir.exists():
+        print(f"ERROR: Data directory does not exist: {active_data_dir}")
         return 1
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    active_output_dir.mkdir(parents=True, exist_ok=True)
     if run_dream:
-        DREAM_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        active_dream_dir.mkdir(parents=True, exist_ok=True)
 
     data_files = sorted(
         path
-        for path in DATA_DIR.iterdir()
+        for path in active_data_dir.iterdir()
         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
     )
 
@@ -982,7 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
         data_files = data_files[: args.limit]
 
     if not data_files:
-        print(f"ERROR: No matching data files found in {DATA_DIR}")
+        print(f"ERROR: No matching data files found in {active_data_dir}")
         return 1
 
     print(f"Found {len(data_files)} data files.")
@@ -996,11 +1122,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Dynamically discover and classify parameters
+    use_user_overrides = (active_model_name == MODEL_NAME)
     fit_initial, fit_bounds, fixed_values, pd_configs = setup_model_parameters(
         kernel=kernel,
-        initial_values_user=INITIAL_VALUES,
-        bounds_user=PARAMETER_BOUNDS,
-        fixed_params_user=FIXED_PARAMETERS,
+        initial_values_user=INITIAL_VALUES if use_user_overrides else {},
+        bounds_user=PARAMETER_BOUNDS if use_user_overrides else {},
+        fixed_params_user=FIXED_PARAMETERS if use_user_overrides else {},
         fit_scales=FIT_SCALES,
         fit_params_user=FIT_PARAMETERS,
     )
@@ -1030,154 +1157,66 @@ def main(argv: list[str] | None = None) -> int:
     # ========================================================================
     # STAGE 1: Optimization Fitting (LM / Amoeba)
     # ========================================================================
-    print()
-    print("=" * 70)
-    print(f"STAGE 1: {active_fit_method.upper()} BATCH FITTING ({OUTPUT_DIR})")
-    print("=" * 70)
-
-    stage1_results = []
-    stage1_opt_results = {}
-    successful_stage1 = 0
-
-    for index, filename in enumerate(data_files, start=1):
-        print(f"\n[{index}/{len(data_files)}] [{active_fit_method.upper()}] {filename.name}")
-
-        try:
-            result = fit_one_file(
-                filename=filename,
-                kernel=kernel,
-                fit_parameters=fit_initial,
-                parameter_bounds=fit_bounds,
-                fixed_parameters=fixed_values,
-                pd_configs=pd_configs,
-                method=active_fit_method,
-            )
-
-            curve_path = write_fit_curve(result, output_dir=OUTPUT_DIR)
-            plot_path = write_plot(result, output_dir=OUTPUT_DIR)
-
-            stage1_results.append(result)
-            stage1_opt_results[filename.name] = result
-            successful_stage1 += 1
-
-            print(f"  Sample type:             {result['sample_type']}")
-            print(f"  Points:                  {result['n_points']}")
-            print(f"  Reduced chi2:            {result['reduced_chi_squared']:.6g}")
-            for p in fit_parameter_names:
-                val = result.get(p, np.nan)
-                print(f"  {p:24s}: {val:.6g}")
-            print(f"  Curve:                   {curve_path}")
-            print(f"  Plot:                    {plot_path}")
-
-        except Exception as error:
-            print(f"  FAILED: {error}")
-            stage1_results.append({
-                "sample": filename.stem,
-                "filename": str(filename),
-                "status": "FAILED",
-                "error": str(error),
-            })
+    stage1_results, stage1_opt_results = run_batch_stage(
+        stage_label=f"STAGE 1: {active_fit_method.upper()} BATCH FITTING",
+        method=active_fit_method,
+        data_files=data_files,
+        kernel=kernel,
+        fit_initial=fit_initial,
+        fit_bounds=fit_bounds,
+        fixed_values=fixed_values,
+        pd_configs=pd_configs,
+        output_dir=active_output_dir,
+    )
 
     summary_path_stage1 = write_summary(
         results=stage1_results,
-        output_dir=OUTPUT_DIR,
+        output_dir=active_output_dir,
         fit_parameters=fit_parameter_names,
         fixed_parameters=fixed_parameter_names,
     )
 
-    print()
-    print("=" * 70)
-    print(f"STAGE 1 ({active_fit_method.upper()}) COMPLETE")
-    print("=" * 70)
-    print(f"Total files:       {len(data_files)}")
-    print(f"Successful fits:   {successful_stage1}")
-    print(f"Failed fits:       {len(data_files) - successful_stage1}")
-    print(f"Output directory:  {OUTPUT_DIR}")
-    print(f"Summary CSV:       {summary_path_stage1}")
-    print("=" * 70)
+    _print_stage_summary(
+        stage_label=f"STAGE 1 ({active_fit_method.upper()})",
+        total_files=len(data_files),
+        successful_fits=len(stage1_opt_results),
+        output_dir=active_output_dir,
+        summary_path=summary_path_stage1,
+    )
 
     # ========================================================================
-    # STAGE 2: DREAM MCMC Sampling (reports/Sasview_Dream)
+    # STAGE 2: DREAM MCMC Sampling
     # Uses Stage 1 fit results as starting parameters
     # ========================================================================
-    if run_dream and successful_stage1 > 0:
-        print()
-        print("=" * 70)
-        print(f"STAGE 2: DREAM BATCH MCMC SAMPLING ({DREAM_OUTPUT_DIR})")
-        print("Using Stage 1 results as starting parameters")
-        print("=" * 70)
-
-        stage2_results = []
-        successful_stage2 = 0
-
-        for index, filename in enumerate(data_files, start=1):
-            print(f"\n[{index}/{len(data_files)}] [DREAM] {filename.name}")
-
-            if filename.name not in stage1_opt_results:
-                print("  SKIPPED: Stage 1 fit failed or unavailable.")
-                stage2_results.append({
-                    "sample": filename.stem,
-                    "filename": str(filename),
-                    "status": "FAILED",
-                    "error": "Stage 1 fit unavailable",
-                })
-                continue
-
-            try:
-                initial_params = stage1_opt_results[filename.name]
-                result = fit_one_file(
-                    filename=filename,
-                    kernel=kernel,
-                    fit_parameters=fit_initial,
-                    parameter_bounds=fit_bounds,
-                    fixed_parameters=fixed_values,
-                    pd_configs=pd_configs,
-                    method="dream",
-                    initial_values=initial_params,
-                    samples=active_dream_samples,
-                )
-
-                curve_path = write_fit_curve(result, output_dir=DREAM_OUTPUT_DIR)
-                plot_path = write_plot(result, output_dir=DREAM_OUTPUT_DIR)
-
-                stage2_results.append(result)
-                successful_stage2 += 1
-
-                print(f"  Sample type:             {result['sample_type']}")
-                print(f"  Points:                  {result['n_points']}")
-                print(f"  Reduced chi2:            {result['reduced_chi_squared']:.6g}")
-                for p in fit_parameter_names:
-                    val = result.get(p, np.nan)
-                    print(f"  {p:24s}: {val:.6g}")
-                print(f"  Curve:                   {curve_path}")
-                print(f"  Plot:                    {plot_path}")
-
-            except Exception as error:
-                print(f"  FAILED: {error}")
-                stage2_results.append({
-                    "sample": filename.stem,
-                    "filename": str(filename),
-                    "status": "FAILED",
-                    "error": str(error),
-                })
+    if run_dream and stage1_opt_results:
+        stage2_results, stage2_opt_results = run_batch_stage(
+            stage_label="STAGE 2: DREAM BATCH MCMC SAMPLING",
+            method="dream",
+            data_files=data_files,
+            kernel=kernel,
+            fit_initial=fit_initial,
+            fit_bounds=fit_bounds,
+            fixed_values=fixed_values,
+            pd_configs=pd_configs,
+            output_dir=active_dream_dir,
+            initial_params_map=stage1_opt_results,
+            samples=active_dream_samples,
+        )
 
         summary_path_stage2 = write_summary(
             results=stage2_results,
-            output_dir=DREAM_OUTPUT_DIR,
+            output_dir=active_dream_dir,
             fit_parameters=fit_parameter_names,
             fixed_parameters=fixed_parameter_names,
         )
 
-        print()
-        print("=" * 70)
-        print("STAGE 2 (DREAM) COMPLETE")
-        print("=" * 70)
-        print(f"Total files:       {len(data_files)}")
-        print(f"Successful fits:   {successful_stage2}")
-        print(f"Failed fits:       {len(data_files) - successful_stage2}")
-        print(f"Output directory:  {DREAM_OUTPUT_DIR}")
-        print(f"Summary CSV:       {summary_path_stage2}")
-        print("=" * 70)
+        _print_stage_summary(
+            stage_label="STAGE 2 (DREAM)",
+            total_files=len(data_files),
+            successful_fits=len(stage2_opt_results),
+            output_dir=active_dream_dir,
+            summary_path=summary_path_stage2,
+        )
 
     return 0
 
