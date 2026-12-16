@@ -159,3 +159,66 @@ def test_ellipsoid_rasberry_wrapper_import():
     spec.loader.exec_module(module)
     assert hasattr(module, "module")
     assert hasattr(module.module, "main")
+
+
+def test_package_cli_main_direct(tmp_path, create_synthetic_sas_file):
+    """Test invoking sas_batch_fitting.cli.main directly."""
+    from sas_batch_fitting.cli import main as package_main
+
+    data_dir = tmp_path / "pkg_data"
+    output_dir = tmp_path / "pkg_out"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    create_synthetic_sas_file("sample_pkg.dat", parent_dir=data_dir)
+
+    ret = package_main([
+        "--data-dir", str(data_dir),
+        "--output-dir", str(output_dir),
+        "--model", "sphere",
+        "--no-dream",
+    ])
+    assert ret == 0
+    assert (output_dir / "sample_pkg_fit_curve.dat").exists()
+    assert (output_dir / "sasmodels_fit_summary.csv").exists()
+
+
+def test_cli_fallback_uncertainty_flag(tmp_path):
+    """Test that two-column data requires --allow-fallback-uncertainty in CLI."""
+    from sas_batch_fitting.cli import main as package_main
+
+    data_dir = tmp_path / "fallback_cli_data"
+    output_dir = tmp_path / "fallback_cli_out"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Write 10 lines of 2-column data (no dI)
+    with open(data_dir / "two_col.dat", "w", encoding="utf-8") as f:
+        f.write("# Q Intensity\n")
+        for i in range(1, 11):
+            f.write(f"{0.01 + i * 0.01:.4f}\t{100.0 / i:.4f}\n")
+
+    # Run without flag -> fit should record failure
+    ret = package_main([
+        "--data-dir", str(data_dir),
+        "--output-dir", str(output_dir),
+        "--model", "sphere",
+        "--no-dream",
+    ])
+    assert ret == 0
+    summary_csv = output_dir / "sasmodels_fit_summary.csv"
+    assert summary_csv.exists()
+    content = summary_csv.read_text(encoding="utf-8")
+    assert "FAILED" in content
+    assert "allow-fallback-uncertainty" in content
+
+    # Run with flag -> should succeed
+    output_dir_success = tmp_path / "fallback_cli_success"
+    ret = package_main([
+        "--data-dir", str(data_dir),
+        "--output-dir", str(output_dir_success),
+        "--model", "sphere",
+        "--no-dream",
+        "--allow-fallback-uncertainty",
+    ])
+    assert ret == 0
+    summary_success = output_dir_success / "sasmodels_fit_summary.csv"
+    content_success = summary_success.read_text(encoding="utf-8")
+    assert "SUCCESS" in content_success

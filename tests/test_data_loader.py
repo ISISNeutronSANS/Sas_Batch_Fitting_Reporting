@@ -90,3 +90,36 @@ def test_load_sasdata_non_existent_file(sfg):
     """Test error handling for non-existent file."""
     with pytest.raises(Exception):
         sfg.load_sasdata(Path("does_not_exist_xyz.dat"))
+
+
+def test_load_sasdata_missing_uncertainty_without_flag_raises_error(sfg, tmp_path):
+    """Test that missing uncertainty raises ValueError when allow_fallback_uncertainty=False."""
+    file_path = tmp_path / "two_column_no_flag.txt"
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write("# Q Intensity\n")
+        f.write("0.02\t100.0\n0.05\t50.0\n")
+
+    with pytest.raises(ValueError, match="Use --allow-fallback-uncertainty to enable sqrt\\(I\\) fallback"):
+        sfg.load_sasdata(file_path, allow_fallback_uncertainty=False)
+
+
+def test_load_sasdata_with_resolution_smearing_dq(sfg, tmp_path):
+    """Test that instrumental resolution (dq / dx) is preserved and sorted."""
+    file_path = tmp_path / "four_column.dat"
+    test_q = [0.10, 0.02, 0.05, 0.08, 0.03, 0.04, 0.06, 0.07, 0.09, 0.11]
+    test_i = [10.0 + idx * 5.0 for idx in range(len(test_q))]
+    test_di = [0.5 + idx * 0.1 for idx in range(len(test_q))]
+    test_dq = [0.001 * (idx + 1) for idx in range(len(test_q))]
+
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write("# Q Intensity dI dQ\n")
+        for q, i, di, dq in zip(test_q, test_i, test_di, test_dq):
+            f.write(f"{q:.4f}\t{i:.4f}\t{di:.4f}\t{dq:.4f}\n")
+
+    data, q, intensity, uncertainty = sfg.load_sasdata(file_path)
+    assert len(q) == 10
+    # Check that sorting was applied to dq synchronously with ascending q
+    assert np.all(np.diff(q) > 0)
+    assert q[0] == pytest.approx(0.02)
+    assert data.dx is not None
+    assert len(data.dx) == 10

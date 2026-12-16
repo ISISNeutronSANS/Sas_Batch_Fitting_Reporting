@@ -8,6 +8,11 @@ import importlib.util
 import sys
 from pathlib import Path
 
+# Ensure src directory is in sys.path for direct imports
+SRC_PATH = Path(__file__).resolve().parent.parent / "src"
+if str(SRC_PATH) not in sys.path:
+    sys.path.insert(0, str(SRC_PATH))
+
 import numpy as np
 import pytest
 from sasmodels.core import load_model

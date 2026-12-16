@@ -196,3 +196,49 @@ def test_unmatched_initial_values(sfg, sphere_kernel, capsys):
     assert "non_existent_radius" not in fit_initial
     captured = capsys.readouterr()
     assert "non_existent_radius" in captured.out
+
+
+def test_cylinder_orientation_parameters_suppressed(sfg, cylinder_kernel):
+    """Verify that orientation angles and orientation polydispersity are fixed in 1D SAS."""
+    fit_initial, fit_bounds, fixed_values, pd_configs = sfg.setup_model_parameters(
+        kernel=cylinder_kernel,
+    )
+    # Form-factor parameters fittable
+    assert "radius" in fit_initial
+    assert "length" in fit_initial
+    assert "radius_pd" in fit_initial
+    assert "length_pd" in fit_initial
+
+    # 1D isotropic: 2D orientation angles and orientation polydispersities must be fixed
+    assert "theta" in fixed_values
+    assert "phi" in fixed_values
+    assert "theta_pd" in fixed_values
+    assert "phi_pd" in fixed_values
+    assert "theta_pd" not in fit_initial
+    assert "phi_pd" not in fit_initial
+
+    # Orientation polydispersity must not be configured for lognormal integration
+    pd_names = [name for name, _ in pd_configs]
+    assert "theta_pd" not in pd_names
+    assert "phi_pd" not in pd_names
+
+
+def test_initial_values_decoupled_from_whitelist(sfg, sphere_kernel):
+    """Test that supplying a starting value does NOT act as an exclusive whitelist."""
+    fit_initial, _, fixed_values, _ = sfg.setup_model_parameters(
+        kernel=sphere_kernel,
+        initial_values_user={"radius": 72.0},
+    )
+    assert fit_initial["radius"] == pytest.approx(72.0)
+    # background, sld, and radius_pd should remain fittable
+    assert "background" in fit_initial
+    assert "radius_pd" in fit_initial
+    assert "sld" in fit_initial
+
+
+def test_unknown_model_raises_value_error():
+    """Test that loading an unknown model raises an informative ValueError."""
+    from sas_batch_fitting.scientific.models import get_sasmodel
+
+    with pytest.raises(ValueError, match="Could not load SasView model 'non_existent_sas_model_123'"):
+        get_sasmodel("non_existent_sas_model_123")

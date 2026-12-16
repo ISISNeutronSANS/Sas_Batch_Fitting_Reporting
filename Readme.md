@@ -48,18 +48,20 @@ Fitting experimental SAS curves across multiple sample conditions typically requ
 
 ## Environment & Installation
 
-The script requires Python with `sasmodels`, `bumps`, `sasdata`, `numpy`, and `matplotlib`.
+The framework requires Python 3.10+ with `sasmodels`, `bumps`, `sasdata`, `numpy`, and `matplotlib`.
 
-Activate the recommended conda environment:
+Activate your environment and install the package in editable mode:
 
 ```bash
 conda activate sasview_env
+pip install -e .
 ```
 
-Verify that the core libraries are available:
+Verify that the core libraries and package entry point are available:
 
 ```bash
-python -c "import bumps, sasmodels, sasdata; print('Environment ready!')"
+sas-batch-fit --help
+python -c "import sas_batch_fitting; print('Ready:', sas_batch_fitting.__version__)"
 ```
 
 ---
@@ -156,33 +158,36 @@ FIT_PARAMETERS: list[str] | None = None
 
 ## Command-Line Interface (CLI) Usage
 
-### Core Script (`Sasview_Fit+report_General.py`)
+### Standard CLI Command (`sas-batch-fit` or `Sasview_Fit+report_General.py`)
 
 ```bash
-# Run batch fit with default model (Ellipsoid_Rasberry) and two-stage fitting
-python "Sasview_Fit+report_General.py"
+# Run batch fit with default model (sphere) and two-stage fitting
+sas-batch-fit --data-dir path/to/data
 
-# Fit using built-in 'sphere' model with Levenberg-Marquardt optimizer
-python "Sasview_Fit+report_General.py" --model sphere --method lm
+# Fit using built-in 'cylinder' model with Levenberg-Marquardt optimizer
+sas-batch-fit --model cylinder --method lm --data-dir path/to/data
 
 # Run Stage 1 optimization only (skip DREAM MCMC)
-python "Sasview_Fit+report_General.py" --model cylinder --no-dream
+sas-batch-fit --model sphere --no-dream --data-dir path/to/data
+
+# Allow sqrt(I) fallback uncertainty for data without error columns
+sas-batch-fit --model sphere --allow-fallback-uncertainty --data-dir path/to/data
 
 # Fit only a specific file from the data directory
-python "Sasview_Fit+report_General.py" --file "sample_01.dat"
+sas-batch-fit --file "sample_01.dat" --data-dir path/to/data
 
 # Test run with a limit on the number of files
-python "Sasview_Fit+report_General.py" --limit 2
+sas-batch-fit --limit 2 --data-dir path/to/data
 
 # Adjust DREAM MCMC sample size
-python "Sasview_Fit+report_General.py" --samples 10000
+sas-batch-fit --samples 10000 --data-dir path/to/data
 ```
 
 ### CLI Arguments Summary
 
 | Argument | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--model` | `str` | `Ellipsoid_Rasberry` | Model name (built-in, custom plugin, or mixture expression). |
+| `--model` | `str` | `sphere` | Model name (built-in model or standard mixture expression). |
 | `--method` | `str` | `lm` | Stage 1 optimizer: `lm` (Levenberg-Marquardt) or `amoeba` (Nelder-Mead). |
 | `--no-dream` | flag | `False` | Disables Stage 2 DREAM MCMC sampling. |
 | `--limit` | `int` | `None` | Restricts batch processing to the first $N$ matching files. |
@@ -191,6 +196,8 @@ python "Sasview_Fit+report_General.py" --samples 10000
 | `--data-dir` | `Path` | `./Furnace_Data2026` | Custom input directory for SAS data files. |
 | `--output-dir` | `Path` | `./reports/Sasview` | Custom directory for Stage 1 fit curves, plots, and summary CSV. |
 | `--dream-dir` | `Path` | `./reports/Sasview_Dream` | Custom directory for Stage 2 DREAM MCMC output. |
+| `--allow-fallback-uncertainty` | flag | `False` | Permits $\sqrt{\|I\|}$ fallback uncertainty when error columns are missing/invalid. |
+| `--fit-scales` | flag | `False` | Enables fitting of scale factors. |
 | `-h`, `--help`| flag | - | Display full CLI help options. |
 
 ### Specialized Runner (`Sasview_Fit+report_EllipsoidRasberrry.py`)
@@ -206,23 +213,23 @@ python "Sasview_Fit+report_EllipsoidRasberrry.py" --limit 1 --no-dream
 Outputs are organized in the configured report directories (`reports/Sasview/` for Stage 1, `reports/Sasview_Dream/` for Stage 2):
 
 1. **Curve Data Files (`<sample>_fit_curve.dat`)**:
-   Tab-delimited 5-column ASCII file:
+   Tab-delimited 5- or 6-column ASCII file:
    ```
-   # Columns: q  measured_intensity  uncertainty  fitted_intensity  normalized_residual
-   0.00512  124.510  2.410  122.980  0.63485
+   # Columns: q  measured_intensity  uncertainty  fitted_intensity  normalized_residual  dq
+   0.00512  124.510  2.410  122.980  0.63485  0.00045
    ...
    ```
 
 2. **Diagnostic Log-Log Plots (`<sample>_fit.png`)**:
-   - **Top panel**: Measured data points with error bars versus theoretical fitted curve on a double-logarithmic scale.
+   - **Top panel**: Measured data points with error bars (and resolution error bars if $dq$ is present) versus theoretical fitted curve on a double-logarithmic scale.
    - **Bottom panel**: Normalized residuals $(I_{\text{meas}} - I_{\text{calc}}) / \sigma$ as a function of $q$.
-   - Title includes the sample name, sample type, active model, and final reduced $\chi^2$.
+   - Title includes the sample name, sample type, active model, and final reduced $\chi_r^2$.
 
 3. **Batch Summary CSV (`sasmodels_fit_summary.csv`)**:
    Includes:
    - Sample identifier, file path, sample type, status (`SUCCESS` or `FAILED`).
    - $Q$-range $[q_{\min}, q_{\max}]$ and number of data points.
-   - Initial $\chi^2$, final $\chi^2$, and reduced $\chi_r^2$.
+   - Initial and final reduced chi-squared (`initial_reduced_chi_squared`, `reduced_chi_squared`).
    - All fixed and fitted model parameter values.
    - For DREAM runs: 68% credible intervals (`<param>_p68_low`, `<param>_p68_high`, `<param>_std`).
    - Error messages if individual fits failed.
@@ -232,21 +239,22 @@ Outputs are organized in the configured report directories (`reports/Sasview/` f
 
 ## Automated Test Suite
 
-A modular test suite built with `pytest` verifies all components of the pipeline across 47 automated tests:
+A modular test suite built with `pytest` verifies all components of the pipeline across 59 automated tests:
 
 ```bash
 conda activate sasview_env
-python -m pytest
+pytest
 ```
 
 ### Test Coverage Overview
 
 - `tests/test_helpers.py` (13 tests): Parameter getters/setters, bounds assignment, name normalization, sample classification.
-- `tests/test_parameter_rules.py` (10 tests): Dynamic parameter classification, rules for polydispersity, scale factors, background, SLD, power, and user overrides.
-- `tests/test_data_loader.py` (6 tests): Ingestion of 1D SAS files, $Q$-filtering, sorting, 2-column fallback uncertainty handling, error conditions.
-- `tests/test_reporting.py` (6 tests): Curve export formatting, PNG plot generation, CSV summary writing, DREAM CI integration, permission error fallbacks.
+- `tests/test_parameter_rules.py` (13 tests): Dynamic parameter classification, rules for polydispersity, scale factors, background, SLD, power, orientation angle suppression, and user overrides decoupling.
+- `tests/test_data_loader.py` (8 tests): Ingestion of 1D SAS files, $Q$-filtering, sorting, 2-column fallback uncertainty handling, instrumental resolution smearing ($dq$), error conditions.
+- `tests/test_reporting.py` (8 tests): Curve export formatting (with $dq$), PNG plot generation, CSV summary writing, DREAM CI integration, permission error fallbacks, strict parameter lookup.
 - `tests/test_fitting.py` (4 tests): Full numerical fits with synthetic data using LM, Amoeba, and DREAM MCMC.
-- `tests/test_cli.py` (8 tests): Command-line interface argument parsing, custom directory handling, batch stage execution, batch limit/file filtering, and runner delegation.
+- `tests/test_cli.py` (10 tests): Command-line interface argument parsing, custom directory handling, batch stage execution, batch limit/file filtering, package entry point, and fallback uncertainty flags.
+- `tests/test_benchmarks.py` (3 tests): Analytical Rayleigh sphere form factor validation, Guinier low-$q$ invariant verification, and exact parameter recovery under numerical optimization.
 
 ---
 
